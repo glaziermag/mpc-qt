@@ -1,0 +1,88 @@
+name: Old CPU probe
+on:
+  push:
+    branches: [probe-old-cpu]
+env:
+  CI_RUN: "52607673601"
+jobs:
+  toolchain:
+    name: Toolchain, ${{ matrix.container || 'runner image' }}
+    runs-on: ubuntu-26.04
+    container: ${{ matrix.container }}
+    strategy:
+      fail-fast: false
+      matrix:
+        container: ["", "ubuntu:26.04"]
+    steps:
+      - name: Install the packages of linux_build.yml
+        run: |
+          SUDO=$(command -v sudo || true)
+          $SUDO apt-get update -qq
+          $SUDO apt-get -y -qq --no-install-recommends install build-essential libboost-stacktrace-dev libgl-dev libmpv-dev linguist-qt6 qt6-tools-dev qt6-base-dev libqt6svg6-dev > /dev/null
+      - name: Compare
+        run: |
+          . /etc/os-release; echo "os: $PRETTY_NAME"
+          echo "apt variants: [$(apt-config dump | grep -i Architecture-Variants | tr '\n' ' ')]"
+          dpkg-query -W -f '${Package} ${Version}\n' g++-15 libc6-dev qt6-base-dev libmpv-dev libboost-stacktrace-dev 2>/dev/null
+          echo "default -march: $(g++ -Q --help=target | awk '$1=="-march="{print $2}')"
+          echo "Scrt1.o: $(readelf -n /usr/lib/x86_64-linux-gnu/Scrt1.o | grep 'ISA needed' || echo 'no ISA note')"
+          echo 'int main(){}' > t.cpp; g++ t.cpp -o t
+          echo "empty program: $(readelf -n t | grep 'ISA needed')"
+          g++ -march=x86-64 t.cpp -o t2
+          echo "empty program with -march=x86-64: $(readelf -n t2 | grep 'ISA needed')"
+  old-cpu:
+    name: Start on an i7-3770 class CPU
+    runs-on: ubuntu-24.04
+    container: ubuntu:26.04
+    steps:
+      - name: Install qemu and the runtime packages of linux_tests.yml
+        run: |
+          apt-get update -qq
+          apt-get -y -qq --no-install-recommends install ca-certificates curl unzip binutils qemu-user xvfb xauth libqt6network6 libqt6openglwidgets6 qt6-svg-plugins libqt6svgwidgets6 qt6-gtk-platformtheme libmpv2 > /dev/null
+          echo "apt variants: [$(apt-config dump | grep -i Architecture-Variants | tr '\n' ' ')]"
+          qemu-x86_64 --version | head -1
+      - uses: actions/download-artifact@v8.0.1
+        with:
+          run-id: ${{ env.CI_RUN }}
+          github-token: ${{ github.token }}
+          pattern: mpc-qt-linux-x64-*
+          merge-multiple: true
+          path: branch
+      - name: Get the published executables
+        run: |
+          curl -sSfL -o dev.zip https://github.com/mpc-qt/dev-builds/releases/download/continuous/mpc-qt-linux-x64-continuous.zip
+          curl -sSfL -o rel.zip https://github.com/mpc-qt/mpc-qt/releases/download/v26.07/mpc-qt-linux-x64-26.07.zip
+          unzip -qo dev.zip -d dev; unzip -qo rel.zip -d rel
+          sha256sum dev/mpc-qt rel/mpc-qt branch/mpc-qt
+      - name: Compare the files
+        run: |
+          for d in rel dev branch; do
+            chmod +x $d/mpc-qt
+            echo "== $d"
+            readelf -n $d/mpc-qt | grep 'ISA needed' | sed 's/^ *//'
+            echo "AVX instructions: $(objdump -d --no-show-raw-insn $d/mpc-qt | grep -cE ':[[:space:]]+v[a-z]')"
+            readelf -V $d/mpc-qt | grep -oE '(GLIBC|GLIBCXX|Qt)_[0-9.]+' | sort -Vu | tr '\n' ' '; echo
+            readelf -d $d/mpc-qt | grep NEEDED | grep -oE '\[.*\]' | sort > $d.needed
+          done
+          diff dev.needed branch.needed && echo "dev and branch need the same libraries"
+      - name: Start each executable
+        run: |
+          export QT_QPA_PLATFORM=offscreen
+          set +e
+          for d in rel dev branch; do
+            for cpu in IvyBridge Haswell native; do
+              if [ $cpu = native ]; then out=$($d/mpc-qt --version 2>&1); else out=$(qemu-x86_64 -cpu $cpu $d/mpc-qt --version 2>&1); fi
+              rc=$?
+              echo "$d | $cpu | exit $rc | $(echo "$out" | grep -v '^qemu-x86_64: warning' | tail -1)"
+            done
+          done
+          exit 0
+      - name: Keep the player open for a minute on the old CPU
+        run: |
+          set +e
+          for d in dev branch; do
+            echo "== $d"
+            timeout 60 xvfb-run -a qemu-x86_64 -cpu IvyBridge $d/mpc-qt --freestanding --no-config --no-files --log-to-console > $d.log 2>&1
+            echo "exit $? (124 = still running after 60 s)"; grep -v 'qemu-x86_64: warning' $d.log | tail -12
+          done
+          exit 0
