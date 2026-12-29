@@ -3,7 +3,7 @@ on:
   push:
     branches: [probe-old-cpu]
 env:
-  CI_RUN: "52607673601"
+  CI_RUN: "52608794962"
 jobs:
   toolchain:
     name: Toolchain, ${{ matrix.container || 'runner image' }}
@@ -86,3 +86,35 @@ jobs:
             echo "exit $? (124 = still running after 60 s)"; grep -v 'qemu-x86_64: warning' $d.log | tail -12
           done
           exit 0
+  added-lines:
+    name: Are the added lines needed
+    runs-on: ubuntu-26.04
+    container: ubuntu:26.04
+    steps:
+      - name: Simulate the package list of master
+        run: |
+          apt-get update -qq
+          apt-get -s --no-install-recommends install build-essential cmake libboost-stacktrace-dev libgl-dev libmpv-dev linguist-qt6 qt6-tools-dev qt6-base-dev libqt6svg6-dev > sim.txt
+          echo "packages: $(grep -c '^Inst ' sim.txt)"
+          for p in ca-certificates git ninja-build sudo; do grep -q "^Inst $p " sim.txt && echo "$p: comes with master's list" || echo "$p: missing"; done
+          command -v sudo || echo "sudo: not in the image"
+      - run: apt-get -y -qq --no-install-recommends install ca-certificates git > /dev/null
+      - uses: actions/checkout@v6.0.2
+        with:
+          repository: mpc-qt/mpc-qt
+          fetch-depth: 1000
+          fetch-tags: true
+      - name: Version without and with safe.directory
+        run: |
+          echo "without: $(git describe --tags 2>&1 | head -1)"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          echo "with: $(git describe --tags 2>&1 | head -1)"
+  pr-commands:
+    name: Commands from the PR text
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          mkdir empty && cd empty
+          curl -LO https://github.com/mpc-qt/dev-builds/releases/download/continuous/mpc-qt-linux-x64-continuous.zip
+          unzip mpc-qt-linux-x64-continuous.zip
+          readelf -n mpc-qt | grep ISA
